@@ -1,23 +1,135 @@
+
 name: Keep Streamlit Alive
 
 on:
   schedule:
-    # 日本時間の「4時間ごと（1時、5時、9時、13時、17時、21時）」に実行
-    - cron: '0 0,4,8,12,16,20 * * *'
-  workflow_dispatch: # 手動実行用ボタン
+    # 日本時間：1:17、5:17、9:17、13:17、17:17、21:17
+    - cron: '17 0,4,8,12,16,20 * * *'
+  workflow_dispatch:
+
+# GitHubへのコミット・プッシュを許可
+permissions:
+  contents: write
 
 jobs:
   ping:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+
     steps:
+      # 1. リポジトリを取得
       - name: Checkout repo
         uses: actions/checkout@v4
 
+      # 2. 既存のダミーコミット機能
       - name: Dummy commit to keep alive
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
-          echo "$(date)" > keep_alive.txt
+
+          date -u +'%Y-%m-%d %H:%M:%S UTC' > keep_alive.txt
+
           git add keep_alive.txt
-          git commit -m "Keep alive ping" || exit 0
+          git commit -m "Keep alive ping"
           git push
+
+      # 3. Pythonをセットアップ
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # 4. ブラウザ自動操作ツールをインストール
+      - name: Install Playwright
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install playwright
+          python -m playwright install --with-deps chromium
+
+      # 5. Streamlitアプリを自動起動・確認
+      - name: Wake Streamlit App
+        env:
+          STREAMLIT_URL: ${{ secrets.STREAMLIT_URL }}
+        run: |
+          if [ -z "$STREAMLIT_URL" ]; then
+            echo "::error::STREAMLIT_URL is not configured"
+            exit 1
+          fi
+
+          python - <<'PY'
+          import asyncio
+          import os
+          import re
+          from playwright.async_api import async_playwright, TimeoutError
+
+          async def main():
+              url = os.environ["STREAMLIT_URL"].strip()
+
+              async with async_playwright() as p:
+                  browser = await p.chromium.launch()
+                  page = await browser.new_page()
+
+                  try:
+                      print("Streamlitアプリにアクセスします")
+
+                      response = await page.goto(
+                          url,
+                          wait_until="domcontentloaded",
+                          timeout=120000
+                      )
+
+                      if response and response.status >= 400:
+                          raise RuntimeError(
+                              f"HTTP Error: {response.status}"
+                          )
+
+                      await page.wait_for_timeout(3000)
+
+                      # 休止状態の場合は起動ボタンをクリック
+                      wake_button = page.get_by_role(
+                          "button",
+                          name=re.compile(
+                              r"get this app back up",
+                              re.IGNORECASE
+                          )
+                      )
+
+                      if await wake_button.count() > 0:
+                          print("休止状態を検出。起動ボタンをクリックします")
+
+                          await wake_button.first.click(
+                              timeout=30000
+                          )
+                      else:
+                          print("起動ボタンなし。通常の起動状態を確認します")
+
+                      # Streamlit本体が表示されるまで待機
+                      await page.locator(
+                          '[data-testid="stApp"]'
+                      ).wait_for(
+                          state="visible",
+                          timeout=240000
+                      )
+
+                      # 接続を少し維持
+                      await page.wait_for_timeout(10000)
+
+                      print("Streamlitアプリの起動を確認しました")
+
+                  except TimeoutError as e:
+                      try:
+                          body = await page.locator("body").inner_text(
+                              timeout=10000
+                          )
+                      except Exception:
+                          body = "ページ内容を取得できませんでした"
+
+                      raise RuntimeError(
+                          f"アプリの起動確認に失敗しました: {body[:500]}"
+                      ) from e
+
+                  finally:
+                      await browser.close()
+
+          asyncio.run(main())
+          PY
