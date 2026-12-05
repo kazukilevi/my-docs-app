@@ -3,49 +3,30 @@ name: Keep Streamlit Alive
 
 on:
   schedule:
-    # 日本時間：1時、5時、9時、13時、17時、21時
+    # 日本時間：1時17分、5時17分、9時17分、13時17分、17時17分、21時17分
     - cron: '17 0,4,8,12,16,20 * * *'
   workflow_dispatch:
-
-permissions:
-  contents: write
 
 jobs:
   ping:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
-      # 1. リポジトリを取得
-      - name: Checkout repo
-        uses: actions/checkout@v4
-
-      # 2. ダミーコミット
-      - name: Dummy commit to keep alive
-        run: |
-          git config --local user.email "action@github.com"
-          git config --local user.name "GitHub Action"
-
-          date -u +'%Y-%m-%d %H:%M:%S UTC' > keep_alive.txt
-
-          git add keep_alive.txt
-          git commit -m "Keep alive ping"
-          git push
-
-      # 3. Pythonをセットアップ
+      # 1. Pythonをセットアップ
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      # 4. Playwrightをインストール
+      # 2. Playwrightをインストール
       - name: Install Playwright
         run: |
           python -m pip install --upgrade pip
           python -m pip install playwright
           python -m playwright install --with-deps chromium
 
-      # 5. Streamlitの起動確認
+      # 3. Streamlitアプリにアクセスして起動状態を確認
       - name: Wake Streamlit App
         env:
           STREAMLIT_URL: ${{ secrets.STREAMLIT_URL }}
@@ -66,20 +47,9 @@ jobs:
 
               async with async_playwright() as p:
                   browser = await p.chromium.launch()
+
                   page = await browser.new_page(
                       viewport={"width": 1440, "height": 1000}
-                  )
-
-                  page.on(
-                      "pageerror",
-                      lambda error: print(f"PAGE ERROR: {error}")
-                  )
-
-                  page.on(
-                      "console",
-                      lambda msg: print(
-                          f"CONSOLE {msg.type}: {msg.text}"
-                      ) if msg.type == "error" else None
                   )
 
                   try:
@@ -91,84 +61,84 @@ jobs:
                           timeout=120000
                       )
 
-                      print(
-                          f"HTTP Status: "
-                          f"{response.status if response else 'None'}"
-                      )
+                      if response:
+                          print(f"HTTP Status: {response.status}")
 
-                      for i in range(48):
-                          await page.wait_for_timeout(5000)
+                      # 最大12分間、30秒ごとに起動状態を確認
+                      for i in range(24):
+                          print(f"起動確認 {i+1}/24")
+
+                          await page.wait_for_timeout(30000)
+
+                          try:
+                              body = await page.locator(
+                                  "body"
+                              ).inner_text(timeout=15000)
+                          except Exception:
+                              body = ""
 
                           title = await page.title()
-                          body = await page.locator(
-                              "body"
-                          ).inner_text(timeout=10000)
 
-                          print(f"確認 {i+1}/48")
                           print(f"タイトル: {title}")
-                          print(f"画面内容: {body[:1500]}")
+                          print(f"画面文字数: {len(body)}")
 
-                          # 休止状態の起動ボタン
-                          if re.search(
-                              r"get this app back up",
-                              body,
+                          # 休止状態の復帰ボタンを検出
+                          wake_pattern = re.compile(
+                              r"get this app back up|wake.{0,20}app|"
+                              r"wake up|アプリ.{0,10}起動",
                               re.IGNORECASE
-                          ):
+                          )
+
+                          if wake_pattern.search(body):
                               print("休止状態を検出しました")
 
-                              button = page.get_by_role(
-                                  "button",
-                                  name=re.compile(
-                                      r"get this app back up",
-                                      re.IGNORECASE
-                                  )
-                              )
+                              buttons = page.get_by_role("button")
 
-                              await button.first.click(timeout=30000)
-                              print("起動ボタンをクリックしました")
+                              for j in range(await buttons.count()):
+                                  button = buttons.nth(j)
+
+                                  try:
+                                      button_text = await button.inner_text(
+                                          timeout=3000
+                                      )
+
+                                      if wake_pattern.search(button_text):
+                                          await button.click(
+                                              timeout=15000
+                                          )
+                                          print("起動ボタンをクリックしました")
+                                          break
+
+                                  except Exception:
+                                      continue
+
+                              await page.wait_for_timeout(10000)
                               continue
 
-                          # 検索アプリの表示確認
-                          if "検索を実行する" in body:
-                              print("検索アプリの起動を確認しました")
+                          # 検索アプリの起動確認
+                          if (
+                              "検索を実行する" in body
+                              or (
+                                  "Google Docs" in body
+                                  and "検索条件" in body
+                              )
+                          ):
+                              print("Streamlitアプリの起動を確認しました")
                               return
 
-                      # 失敗時の調査情報を保存
-                      print("起動確認に失敗しました")
-                      print("HTMLと画面画像を保存します")
+                          print("まだ画面が表示されていません")
 
+                      # 12分待っても起動しなかった場合
                       await page.screenshot(
                           path="streamlit-debug.png",
                           full_page=True
                       )
 
-                      html = await page.content()
-
-                      with open(
-                          "streamlit-debug.html",
-                          "w",
-                          encoding="utf-8"
-                      ) as f:
-                          f.write(html)
-
-                      print("ページURL:", page.url)
-                      print("ページHTML:")
-                      print(html[:10000])
-
-                      print("Streamlit関連要素:")
-                      for selector in [
-                          "[data-testid='stApp']",
-                          "[data-testid='stAppViewContainer']",
-                          "[data-testid='stHeader']",
-                          "iframe"
-                      ]:
-                          count = await page.locator(
-                              selector
-                          ).count()
-                          print(f"{selector}: {count}")
+                      print("最終URL:", page.url)
+                      print("最終タイトル:", await page.title())
 
                       raise RuntimeError(
-                          "検索アプリの起動を確認できませんでした"
+                          "12分以内にStreamlitアプリを確認できませんでした"
                       )
 
                   finally:
@@ -177,14 +147,12 @@ jobs:
           asyncio.run(main())
           PY
 
-      # 6. 調査用ファイルを保存
-      - name: Upload debug files
-        if: always()
+      # 4. エラー調査用のスクリーンショットを保存
+      - name: Upload debug screenshot
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: streamlit-debug
-          path: |
-            streamlit-debug.png
-            streamlit-debug.html
+          path: streamlit-debug.png
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 3
