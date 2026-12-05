@@ -20,7 +20,7 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@v4
 
-      # 2. 既存のダミーコミット機能
+      # 2. ダミーコミット
       - name: Dummy commit to keep alive
         run: |
           git config --local user.email "action@github.com"
@@ -45,7 +45,7 @@ jobs:
           python -m pip install playwright
           python -m playwright install --with-deps chromium
 
-      # 5. Streamlitアプリの起動・状態確認
+      # 5. Streamlitの起動確認
       - name: Wake Streamlit App
         env:
           STREAMLIT_URL: ${{ secrets.STREAMLIT_URL }}
@@ -66,33 +66,49 @@ jobs:
 
               async with async_playwright() as p:
                   browser = await p.chromium.launch()
-                  page = await browser.new_page()
+                  page = await browser.new_page(
+                      viewport={"width": 1440, "height": 1000}
+                  )
+
+                  page.on(
+                      "pageerror",
+                      lambda error: print(f"PAGE ERROR: {error}")
+                  )
+
+                  page.on(
+                      "console",
+                      lambda msg: print(
+                          f"CONSOLE {msg.type}: {msg.text}"
+                      ) if msg.type == "error" else None
+                  )
 
                   try:
                       print("Streamlitにアクセスします")
 
-                      await page.goto(
+                      response = await page.goto(
                           url,
                           wait_until="domcontentloaded",
                           timeout=120000
                       )
 
+                      print(
+                          f"HTTP Status: "
+                          f"{response.status if response else 'None'}"
+                      )
+
                       for i in range(48):
                           await page.wait_for_timeout(5000)
 
-                          current_url = page.url
                           title = await page.title()
-
-                          body = await page.locator("body").inner_text(
-                              timeout=10000
-                          )
+                          body = await page.locator(
+                              "body"
+                          ).inner_text(timeout=10000)
 
                           print(f"確認 {i+1}/48")
-                          print(f"URL: {current_url}")
                           print(f"タイトル: {title}")
                           print(f"画面内容: {body[:1500]}")
 
-                          # 休止状態の確認
+                          # 休止状態の起動ボタン
                           if re.search(
                               r"get this app back up",
                               body,
@@ -109,7 +125,6 @@ jobs:
                               )
 
                               await button.first.click(timeout=30000)
-
                               print("起動ボタンをクリックしました")
                               continue
 
@@ -118,8 +133,42 @@ jobs:
                               print("検索アプリの起動を確認しました")
                               return
 
+                      # 失敗時の調査情報を保存
+                      print("起動確認に失敗しました")
+                      print("HTMLと画面画像を保存します")
+
+                      await page.screenshot(
+                          path="streamlit-debug.png",
+                          full_page=True
+                      )
+
+                      html = await page.content()
+
+                      with open(
+                          "streamlit-debug.html",
+                          "w",
+                          encoding="utf-8"
+                      ) as f:
+                          f.write(html)
+
+                      print("ページURL:", page.url)
+                      print("ページHTML:")
+                      print(html[:10000])
+
+                      print("Streamlit関連要素:")
+                      for selector in [
+                          "[data-testid='stApp']",
+                          "[data-testid='stAppViewContainer']",
+                          "[data-testid='stHeader']",
+                          "iframe"
+                      ]:
+                          count = await page.locator(
+                              selector
+                          ).count()
+                          print(f"{selector}: {count}")
+
                       raise RuntimeError(
-                          "48回確認しましたが、検索アプリを確認できませんでした"
+                          "検索アプリの起動を確認できませんでした"
                       )
 
                   finally:
@@ -127,3 +176,15 @@ jobs:
 
           asyncio.run(main())
           PY
+
+      # 6. 調査用ファイルを保存
+      - name: Upload debug files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: streamlit-debug
+          path: |
+            streamlit-debug.png
+            streamlit-debug.html
+          if-no-files-found: ignore
+          retention-days: 7
